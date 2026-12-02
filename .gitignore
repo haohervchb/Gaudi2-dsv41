@@ -1,0 +1,31 @@
+# Build outputs & generated descriptors
+build/
+csrc/tpc_core/build/
+*.o
+*.so
+*.a
+mme_descs/
+
+# Packed weights & runtime artifacts
+.run/
+packs/
+*.ep4w
+*.sock
+*.rv
+*.pid
+*.log
+/logs/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.eggs/
+*.egg-info/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/

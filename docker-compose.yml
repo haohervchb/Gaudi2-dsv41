@@ -1,0 +1,33 @@
+services:
+  dsv41-gaudi2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gaudi2-dsv41:latest
+    container_name: gaudi2-dsv41
+    runtime: habana
+    ipc: host
+    network_mode: host
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    cap_add:
+      - SYS_NICE
+    environment:
+      HABANA_VISIBLE_DEVICES: "0,1,2,3"
+      HABANA_VISIBLE_MODULES: "${MODULES:-0,1,2,3}"
+      MODEL_DIR: /models/DeepSeek-V4.1-Flash
+      PACK_DIR: /packs
+      MODULES: "${MODULES:-0,1,2,3}"
+      HOST: "0.0.0.0"
+      PORT: "${PORT:-8080}"
+      DSV41_API_KEY: "${DSV41_API_KEY:-}"
+      MAX_BATCH: "${MAX_BATCH:-16}"
+      MAX_SEQ_LEN: "${MAX_SEQ_LEN:-1048576}"
+      PREFIX_CACHE_GIB: "${PREFIX_CACHE_GIB:-64}"
+    volumes:
+      - "${HOST_MODEL_DIR:-./models/DeepSeek-V4.1-Flash}:/models/DeepSeek-V4.1-Flash:ro"
+      - "${HOST_PACK_DIR:-./packs}:/packs:ro"
+    restart: unless-stopped

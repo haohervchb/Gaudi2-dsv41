@@ -1,0 +1,6 @@
+# Optional dependencies for offline HuggingFace -> .ep4w weight packing
+-r requirements.txt
+torch>=2.4.0
+safetensors>=0.4.3
+transformers>=4.45.0
+tokenizers>=0.20.0
