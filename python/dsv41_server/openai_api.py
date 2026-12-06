@@ -141,6 +141,41 @@ class DeepSeekV41Codec:
         self.context_limit = int(context_limit)
         names = {m: ModelVersion.DeepseekV41Flash for m in MODEL_ALIASES}
         self.options = ConversionOptions(default_thinking_mode=default_thinking).with_model_versions_by_name(names)
+        self._user_token_id: int = 128803
+        try:
+            tj = orjson.loads(Path(tokenizer_path).read_bytes())
+            for at in tj.get("added_tokens", ()):
+                if at.get("content") == "<｜User｜>":
+                    self._user_token_id = int(at["id"])
+                    break
+        except Exception:
+            pass
+
+    def _compute_prefix_hints(self, ids: list[int]) -> list[int]:
+        """Identify exact shared system/tools and prior-turn `<｜User｜>` boundaries with zero re-tokenization."""
+        n = len(ids)
+        if n < 280:
+            return []
+        u_tok = self._user_token_id
+        hints: list[int] = []
+        try:
+            first_u = ids.index(u_tok)
+        except ValueError:
+            return []
+        sys_end = first_u + 1
+        if sys_end >= 256 and (n - sys_end) >= 4:
+            hints.append(sys_end)
+        # Also mark the boundary right before the final user turn on multi-turn histories.
+        last_u = first_u
+        for idx in range(n - 1, first_u, -1):
+            if ids[idx] == u_tok:
+                last_u = idx
+                break
+        if last_u > first_u:
+            turn_end = last_u + 1
+            if turn_end >= 256 and (n - turn_end) >= 4 and (not hints or (turn_end - hints[-1]) >= 512):
+                hints.append(turn_end)
+        return hints
 
     def prepare(self, raw_body: bytes) -> dict[str, Any]:
         try:
@@ -190,6 +225,7 @@ class DeepSeekV41Codec:
             "stream": bool(converted.stream),
             "ids": ids,
             "prompt_tokens": prompt_tokens,
+            "prefix_hints": self._compute_prefix_hints(ids),
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "top_p": float(top_p),
@@ -386,6 +422,7 @@ class OpenAIApp:
             top_k=prep["top_k"],
             seed=prep["seed"],
             cache_scope=cache_scope,
+            prefix_hints=prep["prefix_hints"],
         )
 
         try:
@@ -437,12 +474,22 @@ class OpenAIApp:
                 }
             )
 
-            ready_ev = processor.push(
-                InferenceChunk.ready(prompt_usage=PromptUsage(prompt_tokens=prep["prompt_tokens"]))
-            )
-            if ready_ev:
-                frame = b"".join(b"data: " + ev.to_json().encode("utf-8") + b"\n\n" for ev in ready_ev)
-                await send({"type": "http.response.body", "body": frame, "more_body": True})
+            ready_sent = False
+
+            def _emit_ready(cached_tokens: int) -> list[bytes]:
+                nonlocal ready_sent
+                if ready_sent:
+                    return []
+                ready_sent = True
+                ready_ev = processor.push(
+                    InferenceChunk.ready(
+                        prompt_usage=PromptUsage(
+                            prompt_tokens=prep["prompt_tokens"],
+                            prompt_cache_hit_tokens=max(0, int(cached_tokens)),
+                        )
+                    )
+                )
+                return [b"data: " + ev.to_json().encode("utf-8") + b"\n\n" for ev in ready_ev]
 
             while True:
                 if disconnected.is_set():
@@ -464,7 +511,7 @@ class OpenAIApp:
                     await send({"type": "http.response.body", "body": b"data: " + orjson.dumps(err) + b"\n\n", "more_body": True})
                     break
                 if isinstance(msg, P.Tokens):
-                    out_frames: list[bytes] = []
+                    out_frames = _emit_ready(msg.cached_tokens)
                     stop_hit = False
                     for tok in msg.ids:
                         for ev in processor.push(InferenceChunk.tokens([tok])):
@@ -476,16 +523,18 @@ class OpenAIApp:
                         await send({"type": "http.response.body", "body": b"".join(out_frames), "more_body": True})
                     if stop_hit:
                         try:
-                            await self.pod.send(P.Cancel(id=rid))
+                            await self.pod.send(P.Cancel(id=rid, save_prefix=True))
                         except Exception:
                             pass
                         break
                 elif isinstance(msg, P.Finished):
+                    out_frames = _emit_ready(msg.cached_tokens)
                     reason = _FINISH_MAP.get(msg.reason, InferenceFinishReason.Stop)
                     evs = processor.push(InferenceChunk.finish(reason)) + processor.finish()
-                    if evs:
-                        frame = b"".join(b"data: " + ev.to_json().encode("utf-8") + b"\n\n" for ev in evs)
-                        await send({"type": "http.response.body", "body": frame, "more_body": True})
+                    for ev in evs:
+                        out_frames.append(b"data: " + ev.to_json().encode("utf-8") + b"\n\n")
+                    if out_frames:
+                        await send({"type": "http.response.body", "body": b"".join(out_frames), "more_body": True})
                     break
 
             await send({"type": "http.response.body", "body": b"data: [DONE]\n\n", "more_body": False})
@@ -508,12 +557,25 @@ class OpenAIApp:
         q: asyncio.Queue[Any],
         send: ASGISend,
     ) -> None:
-        resp_acc = ChatCompletionResponse(rid, prep["model"], created, prep["prompt_tokens"], 0)
+        resp_acc: ChatCompletionResponse | None = None
+
+        def _ensure_ready(cached_tokens: int) -> ChatCompletionResponse:
+            nonlocal resp_acc
+            if resp_acc is None:
+                cached = max(0, int(cached_tokens))
+                resp_acc = ChatCompletionResponse(rid, prep["model"], created, prep["prompt_tokens"], cached)
+                for ev in processor.push(
+                    InferenceChunk.ready(
+                        prompt_usage=PromptUsage(
+                            prompt_tokens=prep["prompt_tokens"],
+                            prompt_cache_hit_tokens=cached,
+                        )
+                    )
+                ):
+                    resp_acc.accumulate(ev)
+            return resp_acc
+
         try:
-            for ev in processor.push(
-                InferenceChunk.ready(prompt_usage=PromptUsage(prompt_tokens=prep["prompt_tokens"]))
-            ):
-                resp_acc.accumulate(ev)
             while True:
                 msg = await q.get()
                 if isinstance(msg, P.Accepted):
@@ -526,16 +588,17 @@ class OpenAIApp:
                     )
                     return
                 if isinstance(msg, P.Tokens):
+                    acc = _ensure_ready(msg.cached_tokens)
                     stop_hit = False
                     for tok in msg.ids:
                         for ev in processor.push(InferenceChunk.tokens([tok])):
-                            resp_acc.accumulate(ev)
+                            acc.accumulate(ev)
                         if processor.finished:
                             stop_hit = True
                             break
                     if stop_hit:
                         try:
-                            await self.pod.send(P.Cancel(id=rid))
+                            await self.pod.send(P.Cancel(id=rid, save_prefix=True))
                         except Exception:
                             pass
                         break
@@ -547,11 +610,13 @@ class OpenAIApp:
                             {"error": {"message": msg.detail or "Engine failure", "type": "server_error"}},
                         )
                         return
+                    acc = _ensure_ready(msg.cached_tokens)
                     reason = _FINISH_MAP.get(msg.reason, InferenceFinishReason.Stop)
                     for ev in processor.push(InferenceChunk.finish(reason)) + processor.finish():
-                        resp_acc.accumulate(ev)
+                        acc.accumulate(ev)
                     break
-            await _send_raw_json(send, 200, resp_acc.to_json().encode("utf-8"))
+            acc = _ensure_ready(0)
+            await _send_raw_json(send, 200, acc.to_json().encode("utf-8"))
         finally:
             self.pod.unregister(rid)
             processor.close()

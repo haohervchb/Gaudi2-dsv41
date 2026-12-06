@@ -585,8 +585,6 @@ class CtypesDirectBackend(DirectEngineBackend):
         L.ep4_direct_destroy.restype = C.c_int
 
     def _err(self) -> str:
-        if not self.handle:
-            return ""
         raw = self.lib.ep4_direct_last_error(self.handle)
         return raw.decode("utf-8", errors="replace") if raw else ""
 
@@ -903,7 +901,8 @@ class MockDirectBackend(DirectEngineBackend):
         self._match_script(slot_id, hist)
         self.prefill_calls.append({"slot_id": slot_id, "start_pos": start_pos, "n_tokens": len(tok_list), "total_len": len(hist)})
         first_tok = self._predict_next(slot_id, hist, sampling)
-        hist.append(first_tok)
+        # Match C++ Dsv41FullEngine::prefill: `first_tok` is sampled from the last prompt token
+        # and has NOT yet been forwarded into KV (`st.seq_len == start_pos + n_tokens`).
         return first_tok, []
 
     def decode_step(
@@ -924,7 +923,9 @@ class MockDirectBackend(DirectEngineBackend):
                         f"MockDirectBackend::decode_step: sequence exceeds slot[{sid}] cap {cap_s}"
                     )
             hist = self._slots[sid]
-            # Exact C++ engine parity after even-pos preemption kv_import: KV holds 0..pos-1, anchor is at pos.
+            # Exact C++ engine parity: KV holds 0..pos-1; this step forwards `anchor` at `pos`
+            # plus any accepted drafts (`st.seq_len == pos + 1 + accepted`), while the final
+            # bonus token is sampled but NOT yet forwarded into KV!
             if len(hist) == int(pos):
                 hist.append(int(anchor))
             emitted: list[int] = []
@@ -934,20 +935,18 @@ class MockDirectBackend(DirectEngineBackend):
                 for d in ext_draft:
                     tgt = self._predict_next(sid, hist, samp)
                     emitted.append(tgt)
-                    hist.append(tgt)
                     if tgt == int(d):
                         accepted += 1
+                        hist.append(tgt)
                     else:
                         break
                 else:
                     bonus = self._predict_next(sid, hist, samp)
                     emitted.append(bonus)
-                    hist.append(bonus)
                 self.ext_draft_accepted += accepted
             else:
                 nxt = self._predict_next(sid, hist, samp)
                 emitted.append(nxt)
-                hist.append(nxt)
             outs.append((sid, emitted, accepted, []))
         return outs
 
@@ -1578,53 +1577,100 @@ class DirectBlobPrefixCache:
         with self._lock:
             return snap_key in self._snaps
 
-    def plan_checkpoints(self, total_tokens: int, start_pos: int = 0) -> list[int]:
-        """Return aligned intermediate prefix checkpoint positions strictly between `start_pos` and `total_tokens`.
+    def prompt_save_pos(self, total_tokens: int) -> int:
+        """Return the aligned prompt-end snapshot position strictly `< total_tokens` when possible.
+
+        Stopping strictly before `total_tokens - 1` (i.e. `L - 2` for even `L`, `L - 1` for odd `L`)
+        ensures snapshots sit BEFORE mutable turn-end tokens like `<think>` (so default thinking-mode
+        Turn 2 hits ~100%) and remain matchable by exact prompt retries (`pos < L`).
+        """
+        if total_tokens < self.min_tokens:
+            return 0
+        strict_sp = (total_tokens - 1) - ((total_tokens - 1) % self.kv_align)
+        if strict_sp >= self.min_tokens:
+            return strict_sp
+        final_sp = total_tokens - (total_tokens % self.kv_align)
+        return final_sp if final_sp >= self.min_tokens else 0
+
+    def plan_checkpoints(
+        self,
+        total_tokens: int,
+        start_pos: int = 0,
+        hints: Sequence[int] = (),
+    ) -> list[int]:
+        """Return aligned intermediate prefix checkpoint positions strictly between `start_pos` and `prompt_save_pos`.
 
         - For small test/RAG strides (`stride < 4096`), preserves exact `stride` spacing (`256, 512, ...`).
-        - For production CP4 strides (`stride >= 4096`):
-            * Prompts `<= 8 * stride` (`<= 32K` at default `4096`): ZERO intermediate checkpoints (`[]`),
-              so 4K/16K/32K prompts run in full uninterrupted CP4 rounds and save the final prefix
-              snapshot *after* streaming `P.Tokens(first=True)` (zero TTFT overhead!).
-            * Prompts in `(32K, 160K]` (e.g. 64K-131K RAG archives): emit ONLY the single deepest
-              `8 * stride` (`32K`) aligned checkpoint strictly below `total_tokens` (e.g. `98,304` for
-              `102K`, `131,072` for `131K`) so Turn 2 shared-archive RAG achieves >95% prefix cache hit
-              without O(L^2) intermediate PCIe KV exports!
-            * Prompts `> 160K` (256K-1M): sparse `32 * stride` (`128K`) checkpoints.
+        - For production CP4 strides (`stride >= 4096`, default `4096`):
+            * `(2K, 4K]` (`min_cp = stride // 2`): single `2K` checkpoint (1 full CP4 round).
+            * `(4K, 32K]`: up to 2 CP4-aligned checkpoints (`16K` anchor if below prompt + deepest `4K` multiple),
+              so shared 2K-32K system/RAG prefixes achieve >95% hit with minimal export overhead.
+            * `(32K, 160K]`: deepest `32K` checkpoint (plus `+16K` when tail >= 16K).
+            * `> 160K` (256K-1M): sparse `128K` checkpoints.
+        - Optional explicit `hints` (e.g. exact system-prompt/tool-schema boundary from the OpenAI codec)
+          are merged and deduplicated cleanly.
         """
-        stride = self.checkpoint_stride
-        if stride <= 0 or total_tokens <= stride:
+        prompt_sp = self.prompt_save_pos(total_tokens)
+        if prompt_sp <= start_pos:
             return []
-        if stride < 4096:
-            pts: list[int] = []
-            pos = stride
-            while pos < total_tokens:
-                if pos > start_pos and pos >= self.min_tokens:
-                    pts.append(pos)
-                pos += stride
-            return pts
 
-        coarse_stride = stride * 8      # 32K at stride=4096
-        ultra_cap = stride * 40         # 160K at stride=4096
-        ultra_stride = stride * 32      # 128K at stride=4096
-        if total_tokens <= coarse_stride:
-            return []
-        final_sp = total_tokens - (total_tokens % self.kv_align)
-        if total_tokens <= ultra_cap:
-            # Single deepest 32K-aligned checkpoint strictly before total_tokens (e.g. 96K for 102K RAG),
-            # EXCEPT skip when pos >= final_sp (e.g. 131,079 -> final_sp == 131,072 is ALREADY saved
-            # post-TTFT with zero TTFT latency!).
-            pos = ((total_tokens - 1) // coarse_stride) * coarse_stride
-            if pos > start_pos and pos >= self.min_tokens and pos < final_sp and (total_tokens - pos) >= 1024:
-                return [pos]
-            return []
-        pts = []
-        pos = ultra_stride
-        while pos < total_tokens:
-            if pos > start_pos and pos >= self.min_tokens and pos < final_sp and (total_tokens - pos) >= 1024:
-                pts.append(pos)
-            pos += ultra_stride
-        return pts
+        auto_pts: list[int] = []
+        stride = self.checkpoint_stride
+        if stride > 0 and total_tokens > min(stride, max(self.min_tokens, stride // 2)):
+            if stride < 4096:
+                pos = stride
+                while pos < total_tokens:
+                    if pos > start_pos and pos >= self.min_tokens:
+                        auto_pts.append(pos)
+                    pos += stride
+            else:
+                min_cp = max(self.min_tokens, (stride // 2) - ((stride // 2) % self.kv_align))  # 2K
+                mid_stride = stride * 4         # 16K at stride=4096
+                coarse_stride = stride * 8      # 32K at stride=4096
+                ultra_cap = stride * 40         # 160K at stride=4096
+                ultra_stride = stride * 32      # 128K at stride=4096
+
+                def _add(p: int) -> None:
+                    if p > start_pos and p >= self.min_tokens and p < prompt_sp and p not in auto_pts:
+                        auto_pts.append(p)
+
+                if total_tokens <= stride:
+                    if prompt_sp > min_cp:
+                        _add(min_cp)
+                elif total_tokens <= coarse_stride:
+                    if prompt_sp > mid_stride:
+                        _add(mid_stride)
+                    deepest = ((prompt_sp - 1) // stride) * stride
+                    _add(deepest)
+                elif total_tokens <= ultra_cap:
+                    deepest_c = ((prompt_sp - 1) // coarse_stride) * coarse_stride
+                    _add(deepest_c)
+                    if deepest_c + mid_stride < prompt_sp:
+                        _add(deepest_c + mid_stride)
+                else:
+                    pos = ultra_stride
+                    while pos < prompt_sp:
+                        _add(pos)
+                        pos += ultra_stride
+
+        # Merge explicit boundary hints (e.g. exact system+tools prefix end), keeping hints over
+        # nearby auto checkpoints within 256 tokens to avoid redundant exports.
+        hint_pts: list[int] = []
+        for raw_h in hints:
+            hp = int(raw_h) - (int(raw_h) % self.kv_align)
+            if hp > start_pos and hp >= self.min_tokens and hp < prompt_sp and (prompt_sp - hp) >= 2:
+                if hp not in hint_pts:
+                    hint_pts.append(hp)
+        if not hint_pts:
+            auto_pts.sort()
+            return auto_pts
+
+        merged = list(hint_pts)
+        for ap in auto_pts:
+            if all(abs(ap - hp) > 256 for hp in hint_pts):
+                merged.append(ap)
+        merged.sort()
+        return merged
 
     def _drop_locked(self, key: bytes, count_evict: bool = True) -> None:
         snap = self._snaps.pop(key, None)
@@ -1759,6 +1805,7 @@ class _PendingReq:
     sampling: SamplingCfg
     cache_scope: str | None = None
     priority: int = 0
+    prefix_hints: tuple[int, ...] = ()
 
 
 @dataclass
@@ -1774,6 +1821,9 @@ class _ActiveReq:
     anchor_token: int
     sent: int = 1
     pos: int = 0
+    kv_seq_len: int = 0
+    cached_tokens: int = 0
+    pending_prompt_sp: int = 0
     slot_cap: int = 1048576
     priority: int = 0
 
@@ -1794,6 +1844,7 @@ class _InflightPrefill:
     cur_pos: int
     ckpts: deque[int]
     chunk_tokens: int = 16384
+    cached_tokens: int = 0
 
 
 class DirectPodServer:
@@ -1861,9 +1912,10 @@ class DirectPodServer:
         self._free_blocks = int(backend.stats().get("free_kv_blocks", 0))
         self._pending: deque[_PendingReq] = deque()
         self._known_ids: set[str] = set()
-        self._cancel_ids: set[str] = set()
+        self._cancel_ids: dict[str, bool] = {}
         self._conn_reqs: dict[int, set[str]] = {}
         self._drain_deadline: float | None = None
+        self.prefix_save_errors: int = 0
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sock_thread: threading.Thread | None = None
@@ -2159,7 +2211,7 @@ class DirectPodServer:
                         self._conn_reqs.get(pr.conn_id, set()).discard(msg.id)
                         break
                 if cancelled_pr is None and msg.id in self._known_ids:
-                    self._cancel_ids.add(msg.id)
+                    self._cancel_ids[msg.id] = self._cancel_ids.get(msg.id, False) or bool(msg.save_prefix)
             if cancelled_pr is not None:
                 self._send(
                     cancelled_pr.conn_id,
@@ -2204,6 +2256,7 @@ class DirectPodServer:
                         sampling=samp,
                         cache_scope=msg.cache_scope,
                         priority=int(msg.priority),
+                        prefix_hints=tuple(int(h) for h in msg.prefix_hints),
                     )
                     self._pending.append(pr)
                     self._known_ids.add(msg.id)
@@ -2227,13 +2280,13 @@ class DirectPodServer:
             self._pending = keep
             for rid in ids:
                 if rid in self._known_ids:
-                    self._cancel_ids.add(rid)
+                    self._cancel_ids.setdefault(rid, False)
         self._wake.set()
 
     def _mark_done(self, req_id: str, conn_id: int) -> None:
         with self._lock:
             self._known_ids.discard(req_id)
-            self._cancel_ids.discard(req_id)
+            self._cancel_ids.pop(req_id, None)
             self._conn_reqs.get(conn_id, set()).discard(req_id)
 
     # ------------------------------------------------------------------ Serving Loop
@@ -2263,7 +2316,13 @@ class DirectPodServer:
             free_slots.append(pf.slot_id)
             self._send(
                 pf.pr.conn_id,
-                P.Finished(id=pf.pr.id, reason=reason, prompt_tokens=pf.pr.prompt_tokens, output_tokens=0),
+                P.Finished(
+                    id=pf.pr.id,
+                    reason=reason,
+                    prompt_tokens=pf.pr.prompt_tokens,
+                    output_tokens=0,
+                    cached_tokens=pf.cached_tokens,
+                ),
             )
             self._mark_done(pf.pr.id, pf.pr.conn_id)
 
@@ -2285,13 +2344,30 @@ class DirectPodServer:
                 if evicted:
                     self.backend.kv_evict_lockstep(evicted)
             except Exception:
-                pass
+                self.prefix_save_errors += 1
+                traceback.print_exc()
 
         def _finish_active(req: _ActiveReq, reason: str, save_prefix: bool = True) -> None:
             want_save = bool(save_prefix and reason != P.FINISH_ENGINE_FAILURE)
-            defer_save = bool(want_save and len(req.all_tokens) > 1024)
+            # NEVER export past `req.kv_seq_len` (the real computed KV length in the engine):
+            # on `FINISH_LENGTH` hitting the bonus token, `req.all_tokens[-1]` has never been
+            # forwarded through the backbone so HBM holds a rejected draft / stale row!
+            safe_end = min(len(req.all_tokens), req.kv_seq_len)
+            can_save_prompt = bool(
+                req.pending_prompt_sp > 0
+                and req.pending_prompt_sp <= req.kv_seq_len
+                and (req.kv_seq_len - req.pending_prompt_sp) <= 32
+            )
+            defer_save = bool(want_save and max(safe_end, req.pending_prompt_sp) > 1024)
+
+            def _do_saves() -> None:
+                if can_save_prompt:
+                    _save_prefix_at(req.slot_id, req.all_tokens, req.pending_prompt_sp, req.cache_scope)
+                    req.pending_prompt_sp = 0
+                _save_prefix_at(req.slot_id, req.all_tokens, safe_end, req.cache_scope)
+
             if want_save and not defer_save:
-                _save_prefix_at(req.slot_id, req.all_tokens, len(req.all_tokens), req.cache_scope)
+                _do_saves()
             if defer_save:
                 # Stream P.Finished immediately so long-context decode ([DONE] latency) pays ZERO
                 # KV41 PCIe export overhead, then snapshot before freeing the slot & admitting Turn 2!
@@ -2302,9 +2378,10 @@ class DirectPodServer:
                         reason=reason,
                         prompt_tokens=req.prompt_tokens,
                         output_tokens=req.sent,
+                        cached_tokens=req.cached_tokens,
                     ),
                 )
-                _save_prefix_at(req.slot_id, req.all_tokens, len(req.all_tokens), req.cache_scope)
+                _do_saves()
             try:
                 self.backend.free_slot(req.slot_id)
             except Exception:
@@ -2320,6 +2397,7 @@ class DirectPodServer:
                         reason=reason,
                         prompt_tokens=req.prompt_tokens,
                         output_tokens=req.sent,
+                        cached_tokens=req.cached_tokens,
                     ),
                 )
             self._mark_done(req.id, req.conn_id)
@@ -2334,7 +2412,7 @@ class DirectPodServer:
 
             # 1. Process active, swapped, & mid-prefill cancellations
             with self._lock:
-                cancels = set(self._cancel_ids)
+                cancels = dict(self._cancel_ids)
                 draining = self._state == P.STATE_DRAINING
                 drain_dl = self._drain_deadline
             if cancels:
@@ -2353,6 +2431,7 @@ class DirectPodServer:
                                     reason=P.FINISH_CANCELLED,
                                     prompt_tokens=sw.req.prompt_tokens,
                                     output_tokens=sw.req.sent,
+                                    cached_tokens=sw.req.cached_tokens,
                                 ),
                             )
                             self._mark_done(sw.req.id, sw.req.conn_id)
@@ -2367,7 +2446,7 @@ class DirectPodServer:
                 if active:
                     for req in list(active.values()):
                         if req.id in cancels:
-                            _finish_active(req, P.FINISH_CANCELLED, save_prefix=False)
+                            _finish_active(req, P.FINISH_CANCELLED, save_prefix=bool(cancels[req.id]))
 
             # 2. Drain handling
             if draining:
@@ -2471,6 +2550,7 @@ class DirectPodServer:
                                     self.backend.prefill(resumed_sid, catchup, sw.snap_pos, sw.req.sampling)
                             sw.req.slot_id = resumed_sid
                             sw.req.slot_cap = slot_caps[resumed_sid] if 0 <= resumed_sid < len(slot_caps) else max_slot_cap
+                            sw.req.kv_seq_len = sw.req.pos
                             active[resumed_sid] = sw.req
                             self.preempt_swaps_in += 1
                             continue
@@ -2565,7 +2645,20 @@ class DirectPodServer:
                             del self._pending[preempt_pr_idx]
                     if admit_pr is not None and victim_req is not None:
                         try:
-                            snap_pos = int(victim_req.pos) - (int(victim_req.pos) % 2)
+                            if (
+                                victim_req.pending_prompt_sp > 0
+                                and victim_req.pending_prompt_sp <= victim_req.kv_seq_len
+                                and (victim_req.kv_seq_len - victim_req.pending_prompt_sp) <= 32
+                            ):
+                                _save_prefix_at(
+                                    victim_req.slot_id,
+                                    victim_req.all_tokens,
+                                    victim_req.pending_prompt_sp,
+                                    victim_req.cache_scope,
+                                )
+                                victim_req.pending_prompt_sp = 0
+                            swap_lim = min(int(victim_req.pos), int(victim_req.kv_seq_len))
+                            snap_pos = swap_lim - (swap_lim % 2)
                             swap_key = hashlib.blake2b(
                                 f"preempt:{victim_req.id}:{snap_pos}:{self.preempt_swaps_out}".encode("utf-8"),
                                 digest_size=16,
@@ -2597,7 +2690,7 @@ class DirectPodServer:
                                 if self.backend.kv_restore_lockstep(slot_id, sk, blob):
                                     start_pos = matched
                         ckpts = deque(
-                            self.prefix_cache.plan_checkpoints(len(toks_list), start_pos)
+                            self.prefix_cache.plan_checkpoints(len(toks_list), start_pos, hints=admit_pr.prefix_hints)
                             if self.prefix_cache is not None
                             else []
                         )
@@ -2608,6 +2701,7 @@ class DirectPodServer:
                             cur_pos=start_pos,
                             ckpts=ckpts,
                             chunk_tokens=pf_chunk_tokens,
+                            cached_tokens=start_pos,
                         )
                         steps_since_pf_chunk = pf_interleave_steps  # run first chunk immediately
                     except Exception:
@@ -2670,50 +2764,83 @@ class DirectPodServer:
                         inflight_pf = None
                         steps_since_pf_chunk = 0
 
-                        need_final_save = (
-                            self.prefix_cache is not None
-                            and total_len >= self.prefix_cache.min_tokens
-                        )
-                        final_sp = (
-                            total_len - (total_len % self.prefix_cache.kv_align)
-                            if (need_final_save and self.prefix_cache is not None)
+                        prompt_sp = (
+                            self.prefix_cache.prompt_save_pos(total_len)
+                            if self.prefix_cache is not None
                             else 0
                         )
                         do_final_save = bool(
-                            need_final_save
-                            and self.prefix_cache is not None
-                            and final_sp >= self.prefix_cache.min_tokens
-                            and final_sp > pf.cur_pos
+                            self.prefix_cache is not None
+                            and prompt_sp >= self.prefix_cache.min_tokens
+                            and prompt_sp > pf.cur_pos
                         )
 
                         if first_tok in eos_set:
                             if do_final_save:
-                                _save_prefix_at(pf.slot_id, pf.toks_list, final_sp, pf.pr.cache_scope)
+                                _save_prefix_at(pf.slot_id, pf.toks_list, prompt_sp, pf.pr.cache_scope)
                             self.backend.free_slot(pf.slot_id)
                             free_slots.append(pf.slot_id)
-                            self._send(pf.pr.conn_id, P.Finished(id=pf.pr.id, reason=P.FINISH_EOS, prompt_tokens=pf.pr.prompt_tokens, output_tokens=0))
+                            self._send(
+                                pf.pr.conn_id,
+                                P.Finished(
+                                    id=pf.pr.id,
+                                    reason=P.FINISH_EOS,
+                                    prompt_tokens=pf.pr.prompt_tokens,
+                                    output_tokens=0,
+                                    cached_tokens=pf.cached_tokens,
+                                ),
+                            )
                             self._mark_done(pf.pr.id, pf.pr.conn_id)
                         elif first_tok in pf.pr.sampling.stop_ids:
                             if do_final_save:
-                                _save_prefix_at(pf.slot_id, pf.toks_list, final_sp, pf.pr.cache_scope)
+                                _save_prefix_at(pf.slot_id, pf.toks_list, prompt_sp, pf.pr.cache_scope)
                             self.backend.free_slot(pf.slot_id)
                             free_slots.append(pf.slot_id)
-                            self._send(pf.pr.conn_id, P.Finished(id=pf.pr.id, reason=P.FINISH_STOP, prompt_tokens=pf.pr.prompt_tokens, output_tokens=0))
+                            self._send(
+                                pf.pr.conn_id,
+                                P.Finished(
+                                    id=pf.pr.id,
+                                    reason=P.FINISH_STOP,
+                                    prompt_tokens=pf.pr.prompt_tokens,
+                                    output_tokens=0,
+                                    cached_tokens=pf.cached_tokens,
+                                ),
+                            )
                             self._mark_done(pf.pr.id, pf.pr.conn_id)
                         else:
                             # Emit first token IMMEDIATELY so TTFT pays ZERO prefix-cache DMA latency!
-                            self._send(pf.pr.conn_id, P.Tokens(id=pf.pr.id, ids=[first_tok], first=True))
-                            # For long prompts (>1024 tok), defer final prefix save to _finish_active
-                            # (post-P.Finished) so short replies (e.g. 16K/128K Needle) never pay a
-                            # double 250-500 ms PCIe KV41 export stall between Token 1 and Token 2!
+                            self._send(
+                                pf.pr.conn_id,
+                                P.Tokens(
+                                    id=pf.pr.id,
+                                    ids=[first_tok],
+                                    first=True,
+                                    cached_tokens=pf.cached_tokens,
+                                ),
+                            )
+                            # Short prompts (<=1024 tok): snapshot prompt_sp immediately (<1 ms).
+                            # Long prompts (>1024 tok): defer prompt_sp save to post-P.Finished for short replies
+                            # (zero Token1->Token2 stall!) or flush mid-decode before the 176-row win_kv ring wraps.
+                            pending_sp = 0
                             if do_final_save and total_len <= 1024:
-                                _save_prefix_at(pf.slot_id, pf.toks_list, final_sp, pf.pr.cache_scope)
+                                _save_prefix_at(pf.slot_id, pf.toks_list, prompt_sp, pf.pr.cache_scope)
+                            elif do_final_save:
+                                pending_sp = prompt_sp
                             all_toks = pf.toks_list + [first_tok]
                             slot_cap = self.backend.slot_kv_cap(pf.slot_id)
                             if pf.pr.sampling.max_tokens <= 1 or len(all_toks) >= slot_cap - 1:
-                                self._send(pf.pr.conn_id, P.Finished(id=pf.pr.id, reason=P.FINISH_LENGTH, prompt_tokens=pf.pr.prompt_tokens, output_tokens=1))
-                                if do_final_save and total_len > 1024:
-                                    _save_prefix_at(pf.slot_id, pf.toks_list, final_sp, pf.pr.cache_scope)
+                                self._send(
+                                    pf.pr.conn_id,
+                                    P.Finished(
+                                        id=pf.pr.id,
+                                        reason=P.FINISH_LENGTH,
+                                        prompt_tokens=pf.pr.prompt_tokens,
+                                        output_tokens=1,
+                                        cached_tokens=pf.cached_tokens,
+                                    ),
+                                )
+                                if pending_sp > 0:
+                                    _save_prefix_at(pf.slot_id, pf.toks_list, pending_sp, pf.pr.cache_scope)
                                 self.backend.free_slot(pf.slot_id)
                                 free_slots.append(pf.slot_id)
                                 self.requests_completed += 1
@@ -2748,6 +2875,9 @@ class DirectPodServer:
                                     anchor_token=first_tok,
                                     sent=1,
                                     pos=len(all_toks) - 1,
+                                    kv_seq_len=total_len,
+                                    cached_tokens=pf.cached_tokens,
+                                    pending_prompt_sp=pending_sp,
                                     slot_cap=slot_cap,
                                     priority=pf.pr.priority,
                                 )
@@ -2765,6 +2895,13 @@ class DirectPodServer:
                         _finish_active(req, P.FINISH_LENGTH, save_prefix=True)
                 if not active:
                     continue
+                # Flush any deferred prompt-prefix snapshot BEFORE a long decode can wrap the 176-row win_kv ring!
+                # At `kv_seq_len - pending_prompt_sp >= 12` (worst-case 27 <= 48 headroom with 15 drafts),
+                # all 128 sliding-window rows for `pending_prompt_sp` are guaranteed intact.
+                for req in list(active.values()):
+                    if req.pending_prompt_sp > 0 and (req.kv_seq_len - req.pending_prompt_sp) >= 12:
+                        _save_prefix_at(req.slot_id, req.all_tokens, req.pending_prompt_sp, req.cache_scope)
+                        req.pending_prompt_sp = 0
                 steps_since_admit += 1
                 steps_since_pf_chunk += 1
                 self._beat(P.PHASE_STEP)
@@ -2840,8 +2977,9 @@ class DirectPodServer:
                         _finish_active(req, P.FINISH_ENGINE_FAILURE, save_prefix=False)
                     continue
 
-                for req, (sid, emitted, _n_acc, _next_draft) in zip(ordered_reqs, results):
+                for req, (sid, emitted, n_acc, _next_draft) in zip(ordered_reqs, results):
                     assert sid == req.slot_id
+                    req.kv_seq_len = req.pos + 1 + int(n_acc)
                     to_send: list[int] = []
                     finish_reason: str | None = None
                     for tid in emitted:

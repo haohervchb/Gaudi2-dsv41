@@ -9388,12 +9388,23 @@ uint64_t Dsv41FullEngine::kv_export(int32_t slot_id,
     validate_slot_id(slot_id);
     if (!out_meta) throw std::invalid_argument("Dsv41FullEngine::kv_export: out_meta is NULL");
     const uint32_t cap_s = slot_kv_cap(slot_id);
-    if ((end_pos % kKv41Align) != 0 || end_pos > cap_s) {
-        throw std::invalid_argument("Dsv41FullEngine::kv_export: end_pos must be even and <= slot_kv_cap");
+    const auto& st = slots_[static_cast<size_t>(slot_id)];
+    if ((end_pos % kKv41Align) != 0 || end_pos > cap_s || end_pos > st.seq_len) {
+        throw std::invalid_argument(
+            "Dsv41FullEngine::kv_export: end_pos=" + std::to_string(end_pos) +
+            " must be even, <= slot_kv_cap=" + std::to_string(cap_s) +
+            ", and <= slot seq_len=" + std::to_string(st.seq_len));
+    }
+    const uint32_t max_win_rollback = Dsv41Topology::kWindowRingDepth - Dsv41Topology::kSlidingWindow;
+    if (st.seq_len - end_pos > max_win_rollback) {
+        throw std::invalid_argument(
+            "Dsv41FullEngine::kv_export: end_pos=" + std::to_string(end_pos) +
+            " trails seq_len=" + std::to_string(st.seq_len) +
+            " by more than window ring headroom (" + std::to_string(max_win_rollback) + ")");
     }
 
-    const auto& st = slots_[static_cast<size_t>(slot_id)];
-    const uint32_t tail_len = std::min<uint32_t>(end_pos, std::min<uint32_t>(4u, static_cast<uint32_t>(st.engram_history.size())));
+    const uint32_t hist_sz = static_cast<uint32_t>(st.engram_history.size());
+    const uint32_t tail_len = (end_pos <= hist_sz) ? std::min<uint32_t>(end_pos, 4u) : 0u;
     const uint64_t need = calc_kv_blob_bytes(end_pos,
                                              Dsv41Topology::kNumBackboneLayers,
                                              Dsv41Topology::kNumMtpLayers,
@@ -9543,6 +9554,7 @@ void Dsv41FullEngine::kv_import(int32_t slot_id, const void* src_buf, const Ep4D
     st.seq_len = hdr.end_pos;
     st.pending_dspark_draft.clear();
     st.pending_dspark_dists.clear();
+    st.pending_tree_plan = DsparkTreePlan{};
     st.engram_history.assign(hdr.end_pos, EngramDims::kDeadToken);
     if (hdr.engram_tail_len > 0 && hdr.engram_tail_len <= hdr.end_pos) {
         std::memcpy(st.engram_history.data() + (hdr.end_pos - hdr.engram_tail_len),
@@ -9559,6 +9571,7 @@ void Dsv41FullEngine::free_slot(int32_t slot_id) {
     st.engram_history.clear();
     st.pending_dspark_draft.clear();
     st.pending_dspark_dists.clear();
+    st.pending_tree_plan = DsparkTreePlan{};
     if (kv_offload_mgr_) kv_offload_mgr_->free_slot(slot_id);
 }
 

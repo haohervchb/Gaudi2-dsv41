@@ -419,14 +419,23 @@ def test_prefix_cache_lru_eviction_and_scope_isolation() -> None:
     assert cache.match(toks_c, scope="acct1")[0] == 128
 
 
-def test_sparse_checkpoints_above_128k() -> None:
+def test_sparse_checkpoints_and_hints() -> None:
     cache = DPS.DirectBlobPrefixCache(max_bytes=64 << 20, min_tokens=128, checkpoint_stride=4096)
-    assert cache.plan_checkpoints(16384) == []
-    assert cache.plan_checkpoints(32768) == []
+    assert cache.plan_checkpoints(2048) == []
+    assert cache.plan_checkpoints(2080) == [2048]
+    assert cache.plan_checkpoints(8236) == [8192]
+    assert cache.plan_checkpoints(16384) == [12288]
+    assert cache.plan_checkpoints(16824) == [16384]
+    assert cache.plan_checkpoints(24900) == [16384, 24576]
+    assert cache.plan_checkpoints(32768) == [16384, 28672]
+    assert cache.plan_checkpoints(52000) == [32768, 49152]
     assert cache.plan_checkpoints(102450) == [98304]
-    assert cache.plan_checkpoints(131079) == []
+    assert cache.plan_checkpoints(131079) == [131072]
     assert cache.plan_checkpoints(140000) == [131072]
     assert cache.plan_checkpoints(1000000) == [131072, 262144, 393216, 524288, 655360, 786432, 917504]
+    # Explicit system/tool prefix hints are aligned and merged cleanly
+    assert cache.plan_checkpoints(1600, hints=[601]) == [600]
+    assert cache.plan_checkpoints(8236, hints=[4100]) == [4100, 8192]
 
 
 # =============================================================================
@@ -597,24 +606,32 @@ def test_pod_server_prefix_cache_hit_miss_and_scope_isolation(tmp_path: Path) ->
 
         prompt_t2 = prompt_t1 + [900 + i for i in range(12)]
         cli.send(P.Submit(id="t2", tokens=prompt_t2, max_tokens=3, temperature=0.0, cache_scope="acctA"))
-        fin2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "t2")
+        fin2, msgs2 = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "t2")
         assert fin2.output_tokens == 3
-        assert be.prefill_calls[1]["start_pos"] == 192 and be.prefill_calls[1]["n_tokens"] == 12
+        # Strict prompt-end save (`192 -> 190`) sits before mutable turn-end tokens (<think>) & supports exact retry
+        assert be.prefill_calls[1]["start_pos"] == 190 and be.prefill_calls[1]["n_tokens"] == 14
+        assert fin2.cached_tokens == 190
+        t2_first = next(m for m in msgs2 if isinstance(m, P.Tokens) and m.id == "t2" and m.first)
+        assert t2_first.cached_tokens == 190
         assert be.kv_imports == 1
 
         prompt_t3 = prompt_t1 + out_t1 + [1500 + i for i in range(6)]
         cli.send(P.Submit(id="t3", tokens=prompt_t3, max_tokens=3, temperature=0.0, cache_scope="acctA"))
         fin3, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "t3")
         assert fin3.output_tokens == 3
-        assert be.prefill_calls[2]["start_pos"] == 196 and be.prefill_calls[2]["n_tokens"] == 6
+        # FINISH_LENGTH at 192+4=196 only forwarded 195 tokens into KV (`bonus` is uncomputed) -> safe export at 194!
+        assert be.prefill_calls[2]["start_pos"] == 194 and be.prefill_calls[2]["n_tokens"] == 8
+        assert fin3.cached_tokens == 194
         assert be.kv_imports == 2
 
         cli.send(P.Submit(id="t4", tokens=prompt_t2, max_tokens=3, temperature=0.0, cache_scope="acctB"))
         fin4, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "t4")
         assert fin4.output_tokens == 3
+        assert fin4.cached_tokens == 0
         assert be.prefill_calls[3]["start_pos"] == 0 and be.prefill_calls[3]["n_tokens"] == 204
         assert be.kv_imports == 2
         assert srv.prefix_cache is not None and srv.prefix_cache.hits == 2 and srv.prefix_cache.misses == 2
+        assert srv.prefix_save_errors == 0
     finally:
         cli.close()
         srv.stop()
@@ -846,11 +863,11 @@ def test_4rank_lockstep_tcp_ctrl_port_and_eviction_coherence(tmp_path: Path) -> 
         cli.recv()
 
         toks_a = [100 + i for i in range(128)]
-        cli.send(P.Submit(id="ev-a", tokens=toks_a, max_tokens=2, temperature=0.0))
+        cli.send(P.Submit(id="ev-a", tokens=toks_a, max_tokens=3, temperature=0.0))
         cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "ev-a")
 
         toks_b = [500 + i for i in range(128)]
-        cli.send(P.Submit(id="ev-b", tokens=toks_b, max_tokens=2, temperature=0.0))
+        cli.send(P.Submit(id="ev-b", tokens=toks_b, max_tokens=3, temperature=0.0))
         cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "ev-b")
 
         assert srv.prefix_cache is not None and srv.prefix_cache.evictions >= 2
@@ -1079,6 +1096,93 @@ def test_lockstep_4rank_error_recovery_no_pipe_desync(tmp_path: Path) -> None:
     assert worker_rcs == [0, 0, 0]
 
 
+def test_prefix_cache_thinking_multiturn_exact_retry_long_flush_and_stop_save(tmp_path: Path) -> None:
+    """Regression suite covering:
+    1. Long (>1024) thinking-mode Turn 2 diverging at L-1 (<think> -> </think>) on BOTH even and odd L,
+       including mid-decode flush (>12 output tokens) before win_kv ring wrap.
+    2. Exact prompt retry (L_next == L) hits strict prompt snapshot (< L).
+    3. FINISH_LENGTH with even len(all_tokens) never exports uncomputed bonus token (0 save errors).
+    4. P.Cancel(save_prefix=True) (stop-sequence hit) preserves prefix cache, while save_prefix=False drops it.
+    5. Explicit prefix_hints cache exact system-prompt boundary even below 2K.
+    """
+    sock_path = str(tmp_path / "pod_regress.sock")
+    be = DPS.MockDirectBackend(vocab_size=131072, max_batch=4, max_seq_len=8192, step_delay_s=0.005)
+    srv = DPS.DirectPodServer(
+        sock_path,
+        be,
+        heartbeat_s=2.0,
+        enable_prefix_cache=True,
+        prefix_cache_max_bytes=32 * 1024 * 1024,
+        prefix_cache_min_tokens=128,
+        prefix_cache_page_tokens=128,
+        prefix_checkpoint_stride=4096,
+        enable_prompt_lookup=False,
+    )
+    srv.start()
+    cli = _UnixProtoClient(sock_path, timeout=10.0)
+    try:
+        cli.recv()
+
+        # 1 & 2. Long (>1024) prompt ending in <think> (128821) + long reply (>20 tok triggers mid-decode flush!)
+        for plen in (1500, 1501):  # BOTH even and odd prompt lengths!
+            scope = f"think-{plen}"
+            body = [200 + (i % 700) for i in range(plen - 1)]
+            p1 = body + [128821]  # ends with <think>
+            cli.send(P.Submit(id=f"t1-{plen}", tokens=p1, max_tokens=24, temperature=0.0, cache_scope=scope))
+            fin1, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"t1-{plen}")
+            assert fin1.reason == P.FINISH_LENGTH and fin1.cached_tokens == 0
+
+            # Turn 2 replaces <think> (128821) with </think> (128822) at index plen - 1!
+            p2 = body + [128822, 501, 502, 503, 504]
+            cli.send(P.Submit(id=f"t2-{plen}", tokens=p2, max_tokens=4, temperature=0.0, cache_scope=scope))
+            fin2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"t2-{plen}")
+            expected_sp = (plen - 1) - ((plen - 1) % 2)
+            assert fin2.cached_tokens == expected_sp
+
+            # Exact prompt retry (identical p1) MUST also hit expected_sp!
+            cli.send(P.Submit(id=f"retry-{plen}", tokens=p1, max_tokens=4, temperature=0.0, cache_scope=scope))
+            fin_r, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"retry-{plen}")
+            assert fin_r.cached_tokens == expected_sp
+
+        # 3. Cancel with save_prefix=True (stop sequence) preserves cache; save_prefix=False discards it
+        p_stop = [300 + (i % 500) for i in range(1400)]
+        cli.send(P.Submit(id="stop1", tokens=p_stop, max_tokens=80, temperature=0.0, cache_scope="stop-sc"))
+        cli.recv_until(lambda m: isinstance(m, P.Tokens) and m.id == "stop1" and m.first)
+        cli.send(P.Cancel(id="stop1", save_prefix=True))
+        fin_s1, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "stop1")
+        assert fin_s1.reason == P.FINISH_CANCELLED
+
+        cli.send(P.Submit(id="stop2", tokens=p_stop + [901, 902], max_tokens=4, temperature=0.0, cache_scope="stop-sc"))
+        fin_s2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "stop2")
+        assert fin_s2.cached_tokens >= 1398
+
+        p_drop = [600 + (i % 500) for i in range(1400)]
+        cli.send(P.Submit(id="drop1", tokens=p_drop, max_tokens=80, temperature=0.0, cache_scope="drop-sc"))
+        cli.recv_until(lambda m: isinstance(m, P.Tokens) and m.id == "drop1" and m.first)
+        cli.send(P.Cancel(id="drop1", save_prefix=False))
+        cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "drop1")
+
+        cli.send(P.Submit(id="drop2", tokens=p_drop + [901, 902], max_tokens=4, temperature=0.0, cache_scope="drop-sc"))
+        fin_d2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "drop2")
+        assert fin_d2.cached_tokens == 0
+
+        # 4. Explicit prefix_hints caches exact system-prompt boundary even < 2K
+        sys_toks = [700 + (i % 300) for i in range(620)]
+        q1_toks = [1100 + i for i in range(60)]
+        q2_toks = [1200 + i for i in range(60)]
+        cli.send(P.Submit(id="sys1", tokens=sys_toks + q1_toks, max_tokens=4, temperature=0.0, cache_scope="sys-sc", prefix_hints=[620]))
+        cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "sys1")
+        cli.send(P.Submit(id="sys2", tokens=sys_toks + q2_toks, max_tokens=4, temperature=0.0, cache_scope="sys-sc", prefix_hints=[620]))
+        fin_sys2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "sys2")
+        assert fin_sys2.cached_tokens == 620
+
+        assert srv.prefix_save_errors == 0
+    finally:
+        cli.close()
+        srv.stop()
+        be.close()
+
+
 def test_preempt_swap_long_ctx_and_priority_zero_lost_tokens(tmp_path: Path) -> None:
     short_prompt = [20, 30, 40, 50, 60]
     base_sock = str(tmp_path / "base_preempt.sock")
@@ -1196,3 +1300,90 @@ def test_preempt_swap_4rank_lockstep_priority(tmp_path: Path) -> None:
         for wt in worker_threads:
             wt.join(timeout=5.0)
     assert worker_rcs == [0, 0, 0]
+
+
+def test_prefix_cache_thinking_multiturn_exact_retry_long_flush_and_stop_save(tmp_path: Path) -> None:
+    """Regression suite covering:
+    1. Long (>1024) thinking-mode Turn 2 diverging at L-1 (<think> -> </think>) on BOTH even and odd L,
+       including mid-decode flush (>12 output tokens) before win_kv ring wrap.
+    2. Exact prompt retry (L_next == L) hits strict prompt snapshot (< L).
+    3. FINISH_LENGTH with even len(all_tokens) never exports uncomputed bonus token (0 save errors).
+    4. P.Cancel(save_prefix=True) (stop-sequence hit) preserves prefix cache, while save_prefix=False drops it.
+    5. Explicit prefix_hints cache exact system-prompt boundary even below 2K.
+    """
+    sock_path = str(tmp_path / "pod_regress.sock")
+    be = DPS.MockDirectBackend(vocab_size=131072, max_batch=4, max_seq_len=8192, step_delay_s=0.005)
+    srv = DPS.DirectPodServer(
+        sock_path,
+        be,
+        heartbeat_s=2.0,
+        enable_prefix_cache=True,
+        prefix_cache_max_bytes=32 * 1024 * 1024,
+        prefix_cache_min_tokens=128,
+        prefix_cache_page_tokens=128,
+        prefix_checkpoint_stride=4096,
+        enable_prompt_lookup=False,
+    )
+    srv.start()
+    cli = _UnixProtoClient(sock_path, timeout=10.0)
+    try:
+        cli.recv()
+
+        # 1 & 2. Long (>1024) prompt ending in <think> (128821) + long reply (>20 tok triggers mid-decode flush!)
+        for plen in (1500, 1501):  # BOTH even and odd prompt lengths!
+            scope = f"think-{plen}"
+            body = [200 + (i % 700) for i in range(plen - 1)]
+            p1 = body + [128821]  # ends with <think>
+            cli.send(P.Submit(id=f"t1-{plen}", tokens=p1, max_tokens=24, temperature=0.0, cache_scope=scope))
+            fin1, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"t1-{plen}")
+            assert fin1.reason == P.FINISH_LENGTH and fin1.cached_tokens == 0
+
+            # Turn 2 replaces <think> (128821) with </think> (128822) at index plen - 1!
+            p2 = body + [128822, 501, 502, 503, 504]
+            cli.send(P.Submit(id=f"t2-{plen}", tokens=p2, max_tokens=4, temperature=0.0, cache_scope=scope))
+            fin2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"t2-{plen}")
+            expected_sp = (plen - 1) - ((plen - 1) % 2)
+            assert fin2.cached_tokens == expected_sp
+
+            # Exact prompt retry (identical p1) MUST also hit expected_sp!
+            cli.send(P.Submit(id=f"retry-{plen}", tokens=p1, max_tokens=4, temperature=0.0, cache_scope=scope))
+            fin_r, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == f"retry-{plen}")
+            assert fin_r.cached_tokens == expected_sp
+
+        # 3. Cancel with save_prefix=True (stop sequence) preserves cache; save_prefix=False discards it
+        p_stop = [300 + (i % 500) for i in range(1400)]
+        cli.send(P.Submit(id="stop1", tokens=p_stop, max_tokens=80, temperature=0.0, cache_scope="stop-sc"))
+        cli.recv_until(lambda m: isinstance(m, P.Tokens) and m.id == "stop1" and m.first)
+        cli.send(P.Cancel(id="stop1", save_prefix=True))
+        fin_s1, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "stop1")
+        assert fin_s1.reason == P.FINISH_CANCELLED
+
+        cli.send(P.Submit(id="stop2", tokens=p_stop + [901, 902], max_tokens=4, temperature=0.0, cache_scope="stop-sc"))
+        fin_s2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "stop2")
+        assert fin_s2.cached_tokens >= 1398
+
+        p_drop = [600 + (i % 500) for i in range(1400)]
+        cli.send(P.Submit(id="drop1", tokens=p_drop, max_tokens=80, temperature=0.0, cache_scope="drop-sc"))
+        cli.recv_until(lambda m: isinstance(m, P.Tokens) and m.id == "drop1" and m.first)
+        cli.send(P.Cancel(id="drop1", save_prefix=False))
+        cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "drop1")
+
+        cli.send(P.Submit(id="drop2", tokens=p_drop + [901, 902], max_tokens=4, temperature=0.0, cache_scope="drop-sc"))
+        fin_d2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "drop2")
+        assert fin_d2.cached_tokens == 0
+
+        # 4. Explicit prefix_hints caches exact system-prompt boundary even < 2K
+        sys_toks = [700 + (i % 300) for i in range(620)]
+        q1_toks = [1100 + i for i in range(60)]
+        q2_toks = [1200 + i for i in range(60)]
+        cli.send(P.Submit(id="sys1", tokens=sys_toks + q1_toks, max_tokens=4, temperature=0.0, cache_scope="sys-sc", prefix_hints=[620]))
+        cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "sys1")
+        cli.send(P.Submit(id="sys2", tokens=sys_toks + q2_toks, max_tokens=4, temperature=0.0, cache_scope="sys-sc", prefix_hints=[620]))
+        fin_sys2, _ = cli.recv_until(lambda m: isinstance(m, P.Finished) and m.id == "sys2")
+        assert fin_sys2.cached_tokens == 620
+
+        assert srv.prefix_save_errors == 0
+    finally:
+        cli.close()
+        srv.stop()
+        be.close()

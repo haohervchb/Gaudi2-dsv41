@@ -89,6 +89,7 @@ class Submit:
     priority: int = 0
     cache_scope: str | None = None
     images: list[dict[str, Any]] | None = None
+    prefix_hints: list[int] = field(default_factory=list)
 
     def resolved_tokens(self) -> list[int]:
         if self.tokens_u32:
@@ -111,6 +112,7 @@ class Submit:
 @dataclass
 class Cancel:
     id: str
+    save_prefix: bool = False
 
 
 @dataclass
@@ -142,6 +144,7 @@ class Tokens:
     id: str
     ids: list[int]
     first: bool = False
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -150,6 +153,7 @@ class Finished:
     reason: str
     prompt_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
     detail: str = ""
 
 
